@@ -271,3 +271,104 @@ Future<List<Listing>> fetchDivar(CarConfig car) async {
       },
       'search_data': {
         'form_data': {
+          'data': {
+            'category': {'str': {'value': 'light'}}
+          }
+        },
+        'query': car.query,
+      },
+    };
+    final data = await _req('POST', Uri.https('api.divar.ir', '/v8/postlist/w/search'), body: payload);
+    final widgets = _l(_m(data)['list_widgets']);
+    var added = 0;
+    for (final w in widgets) {
+      final d = _m(_m(w)['data']);
+      final title = (d['title'] ?? '').toString();
+      if (title.isEmpty) continue;
+      final token = (_m(_m(d['action'])['payload'])['token'] ?? '').toString();
+      if (token.isNotEmpty && !seen.add(token)) continue;
+      added++;
+      final lines = ['top_description_text', 'middle_description_text', 'bottom_description_text', 'description']
+          .expand((k) => (d[k] ?? '').toString().split('\n'))
+          .toList();
+      final priceLine = lines.firstWhere((x) => x.contains('تومان'), orElse: () => '');
+      final milLine = lines.firstWhere((x) => x.contains('کارکرد') || x.contains('صفر'), orElse: () => '');
+      out.add(Listing(title, parsePrice(priceLine), milLine,
+          token.isEmpty ? 'divar-${out.length}' : 'https://divar.ir/v/$token'));
+    }
+    if (added == 0) break;
+  }
+  return out;
+}
+
+// ======================= جمع‌آوری روزانه =======================
+Future<void> collect(void Function(String) log) async {
+  final day = isoDate(DateTime.now());
+  try {
+    final rate = await fetchTodayDollar();
+    if (rate != null) {
+      await saveDollar(day, rate, 'tgju');
+      log('دلار امروز: ${fmt(rate)} تومان');
+    } else {
+      log('نرخ دلار دریافت نشد؛ آن را دستی وارد کنید');
+    }
+  } catch (e) {
+    log('خطای دریافت دلار؛ آن را دستی وارد کنید');
+  }
+
+  final sources = {'باما': fetchBama, 'دیوار': fetchDivar};
+  for (final car in cars) {
+    final all = <int>[];
+    for (final e in sources.entries) {
+      List<Listing> ls;
+      try {
+        ls = await e.value(car);
+      } catch (_) {
+        ls = [];
+        log('${e.key} / ${car.name}: خطا در دریافت');
+      }
+      final urls = <String>{};
+      final prices = <int>[];
+      for (final l in ls) {
+        final pr = l.price;
+        if (pr == null || pr < car.minPrice || pr > car.maxPrice) continue;
+        if (!matchesCar(l.title, car) || !isZeroKm(l.title, l.mileage)) continue;
+        if (!urls.add(l.url)) continue;
+        prices.add(pr);
+        await saveListing(day, car.id, e.key, l.title, pr, l.url);
+      }
+      if (prices.isNotEmpty) {
+        await saveDailyPrice(day, car.id, e.key, robustMedian(prices)!, prices.length);
+      }
+      all.addAll(prices);
+      log('${car.name} | ${e.key}: ${prices.length} آگهی معتبر');
+    }
+    if (all.isNotEmpty) {
+      await saveDailyPrice(day, car.id, 'all', robustMedian(all)!, all.length);
+    }
+  }
+}
+
+// ======================= محاسبه =======================
+class Result {
+  final CarConfig car;
+  final String baseDate;
+  final int p0, d0, p1, d1;
+  Result(this.car, this.baseDate, this.p0, this.d0, this.p1, this.d1);
+  double get usd => p0 / d0; // قیمت دلاری در تاریخ مبنا
+  double get adjusted => usd * d1; // قیمت تعدیل‌شده با دلار امروز
+  double get pct => (adjusted - p1) / p1 * 100; // درصد اختلاف
+}
+
+Future<Result?> compareCar(CarConfig car, String base, String today) async {
+  final b = await _carPrice(car.id, base);
+  final n = await _carPrice(car.id, today);
+  if (b == null || n == null) return null;
+  final ub = await _dollar(b['date'] as String);
+  final un = await _dollar(n['date'] as String);
+  if (ub == null || un == null) return null;
+  return Result(car, b['date'] as String, b['median_price'] as int, ub['rate'] as int,
+      n['median_price'] as int, un['rate'] as int);
+}
+
+        'form_data': {
